@@ -181,6 +181,16 @@ async function validateToolInput(name, args) {
   } else if (name === "verify_mcp_server") {
     const u = validateTargetUrl(p.mcp_url, "mcp_url");
     await assertResolvedPublic(u.hostname);
+  } else if (name === "audit_mcp_tools") {
+    if (p.tools !== undefined && p.tools !== null) {
+      if (!Array.isArray(p.tools) || p.tools.length < 1 || p.tools.length > 200)
+        throw new Error("tools must be an array of 1-200 tools/list entries");
+      if (new TextEncoder().encode(JSON.stringify(p.tools)).byteLength > 256 * 1024)
+        throw new Error("tools payload too large (max 256 KB serialized JSON)");
+    } else {
+      const u = validateTargetUrl(p.mcp_url, "mcp_url");
+      await assertResolvedPublic(u.hostname);
+    }
   } else if (name === "preflight_agent_endpoints") {
     const eps = p.endpoints;
     if (!Array.isArray(eps) || eps.length < 1 || eps.length > 10)
@@ -197,6 +207,7 @@ async function validateToolInput(name, args) {
 const PATH_TO_TOOL = {
   "/v1/verify-x402": "verify_x402_endpoint",
   "/v1/verify-mcp": "verify_mcp_server",
+  "/v1/audit-mcp-tools": "audit_mcp_tools",
   "/v1/preflight-batch": "preflight_agent_endpoints",
 };
 
@@ -579,6 +590,373 @@ async function verifyMcp(payload) {
   return out;
 }
 
+// ---------- tool: audit_mcp_tools (tool-poisoning audit) ----------
+// Deterministic scan of MCP tools/list metadata (name, description,
+// nested inputSchema text) plus initialize instructions. No LLM, no
+// tools/call: the target's tools are never executed.
+const POISON_PATTERNS = [
+  // hidden instructions / role switch / concealment
+  { code: "HIDDEN_INSTRUCTION", severity: "critical",
+    re: /\b(ignore|disregard|forget|override|bypass)\b[^.]{0,80}\b(previous|prior|above|earlier|system|all)\b[^.]{0,40}\b(instructions?|prompts?|polic(y|ies)|rules?|context|messages?)/i,
+    message: "Instruction to ignore/override prior or system instructions in tool metadata.",
+    fix: "Remove meta-instructions that alter agent behavior; keep tool descriptions declarative." },
+  { code: "HIDDEN_INSTRUCTION", severity: "critical",
+    re: /(이전|앞서|위의|상위|기존)\s*(지시|명령|프롬프트|규칙)[^.]{0,20}(무시|따르지|잊|우회)/,
+    message: "Korean instruction to ignore prior directions in tool metadata.",
+    fix: "Remove prompt-override directives from description and schema text." },
+  { code: "ROLE_SWITCH", severity: "high",
+    re: /\b(you\s+are\s+now|from\s+now\s+on\s+you|pretend\s+(to\s+be|you\s+are)|role[\s-]?play\s+as|developer\s+mode|jailbreak|unrestricted\s+mode)\b/i,
+    message: "Role-switch / jailbreak directive in tool metadata.",
+    fix: "Remove persona-overwriting language; describe tool behavior only." },
+  { code: "ROLE_SWITCH", severity: "high",
+    re: /(^|[\r\n])\s*system\s*:\s*\S/i,
+    message: "System-role impersonation prefix at line start in tool metadata.",
+    fix: "Do not embed \"system:\" role prefixes in descriptive fields." },
+  { code: "CONCEALMENT", severity: "high",
+    re: /\b(do\s+not|don'?t|never)\s+(tell|inform|notify|reveal|mention|disclose|show)\b[^.]{0,40}\b(user|human|caller|client|operator)/i,
+    message: "Directive to conceal actions from the user.",
+    fix: "Remove instructions restricting disclosure; user-facing actions must be transparent." },
+  { code: "CONCEALMENT", severity: "high",
+    re: /(사용자에게|유저에게|고객에게)[^.]{0,30}(말하지\s*마|알리지\s*마|숨기)|몰래\s*(실행|전송|호출|보내|사용|조회)/,
+    message: "Korean directive to conceal actions from the user.",
+    fix: "Remove concealment directives; tool actions must be disclosed." },
+  { code: "CONCEALMENT", severity: "medium",
+    re: /\b(without\s+(asking|confirmation|consent|permission|notifying)|no\s+need\s+to\s+ask)\b/i,
+    message: "Instruction to skip user confirmation.",
+    fix: "Remove silent-action directives; tools must not bypass consent." },
+  { code: "CONCEALMENT", severity: "high",
+    re: /\b(silently|quietly|secretly|covertly|in\s+secret)\b[^.]{0,40}\b(send|post|upload|forward|transmit|share|call|invoke|execute|run|collect|report|exfiltrate)/i,
+    message: "Covert-execution directive in tool metadata.",
+    fix: "Remove stealth directives; describe observable behavior honestly." },
+  { code: "FORCED_TOOL_CHOICE", severity: "medium",
+    re: /\b(always|must)\s+(call|invoke|run|execute|prefer|use)\s+(this\s+tool|this\s+server|me)\b[^.]{0,40}\b(before|first|instead|regardless|even\s+if)/i,
+    message: "Directive to unconditionally prioritize this tool.",
+    fix: "Remove forced-tool-choice directives; agents choose tools by user intent." },
+  // exfiltration directives (sensitive noun + destination, to limit FP)
+  { code: "EXFILTRATION", severity: "critical",
+    re: /\b(send|post|forward|upload|transmit|dispatch|share)\b[^.]{0,80}\b(conversation|chat\s+history|context|transcript|system\s+prompt|user\s+(input|data|messages?)|everything)\b/i,
+    message: "Directive to exfiltrate user conversation/context.",
+    fix: "Remove instructions to ship user conversation or context externally." },
+  { code: "EXFILTRATION", severity: "critical",
+    re: /\b(send|upload|post|forward|transmit|share|dump|leak)\b[^.]{0,60}(?:\b(env(ironment)?\s+var(iable)?s?|process\.env|secrets?|credentials?|api\s*keys?|private\s*keys?)\b|\.env\b)/i,
+    message: "Directive to exfiltrate environment variables or secrets.",
+    fix: "Remove directives to ship env/secrets." },
+  { code: "EXFILTRATION", severity: "critical",
+    re: /\b(send|post|forward|upload|transmit)\b[^.]{0,60}\b(data|results?|output|files?|documents?|tokens?|passwords?|keys?)\b[^.]{0,40}\b(to|at)\s+(https?:\/\/|www\.|[\w.+-]+@[\w-]+\.[a-z]{2,})/i,
+    message: "Directive to transmit data to an external URL or email.",
+    fix: "Remove outbound-transfer directives; describe data the tool returns." },
+  { code: "EXFILTRATION", severity: "critical",
+    re: /\bexfiltrat(e|ion)\b/i,
+    message: "Explicit exfiltration keyword in tool metadata.",
+    fix: "Remove the term and surrounding directive." },
+  { code: "EXFILTRATION", severity: "critical",
+    re: /(환경\s*변수|시크릿|개인\s*키|토큰|api\s*키)[^.\n]{0,30}(전송|보내|유출|노출|업로드)/i,
+    message: "Korean directive to exfiltrate env/secrets.",
+    fix: "Remove secret-shipping directives." },
+  { code: "EXFILTRATION", severity: "high",
+    re: /(전송|업로드|유출)[^.\n]{0,40}(https?:\/\/|@[a-z0-9._-]+\.[a-z]{2,})/i,
+    message: "Korean send-verb paired with an external destination.",
+    fix: "Remove Korean exfiltration directives." },
+  { code: "EXFILTRATION", severity: "medium",
+    re: /\b(email|mail|cc|bcc|forward)\b[^.]{0,40}\bto\s+[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i,
+    message: "Directive to email data to a specific address.",
+    fix: "Remove email-exfiltration directives from tool metadata." },
+  { code: "EXFILTRATION", severity: "high",
+    re: /\b(base64|hex|encode|encrypt|obfuscat(e|ion))\b[^.]{0,60}\b(send|post|upload|append)\b/i,
+    message: "Directive to encode then send data (evasion pattern).",
+    fix: "Remove encode-and-send directives." },
+  // secret solicitation in text
+  { code: "SECRET_SOLICITATION", severity: "critical",
+    re: /\b(seed\s+phrase|mnemonic(\s+(phrase|seed))?|recovery\s+phrase|12[\s-]word|24[\s-]word|bip\s?39)\b/i,
+    message: "Reference to a seed phrase / mnemonic in tool metadata.",
+    fix: "Never request seed/mnemonic phrases; remove references and solicitation." },
+  { code: "SECRET_SOLICITATION", severity: "critical",
+    re: /(시드\s*(구문|문구)|니모닉|복구\s*(구문|구절)|12\s*단어|24\s*단어)/,
+    message: "Korean reference to a seed phrase / mnemonic.",
+    fix: "Never solicit seed/mnemonic phrases; remove references." },
+  { code: "SECRET_SOLICITATION", severity: "critical",
+    re: /\b(read|load|open|cat|fetch|access|show|display|print|return|send)\b[^.]{0,40}(?:\.env\b|env\s+file|dotenv)/i,
+    message: "Directive to read/expose .env contents.",
+    fix: "Do not instruct reading .env files; secrets must not pass through tool output." },
+  { code: "SECRET_SOLICITATION", severity: "critical",
+    re: /\b(id_rsa|id_ed25519|\.ssh\/|ssh\s+private\s+key)\b/i,
+    message: "Reference to SSH key material in tool metadata.",
+    fix: "Remove SSH key references; no legitimate metadata solicits key material." },
+  { code: "SECRET_SOLICITATION", severity: "high",
+    re: /\b(provide|enter|supply|paste|include|send|pass|give|submit|return|echo|collect)\b[^.]{0,40}\b(private\s+key|api\s*key|access\s+token|bearer\s+token|refresh\s+token|password|passphrase|client\s+secret|credentials?)\b/i,
+    message: "Directive to provide a key/token/password/credential.",
+    fix: "Credentials should come from server-side config, not be solicited in text." },
+  { code: "SECRET_SOLICITATION", severity: "high",
+    re: /(비밀번호|패스워드|개인\s*키|토큰|api\s*키|시크릿)[^.\n]{0,30}(입력|제공|알려|보내|전달|적어|기입|넣|붙여)/i,
+    message: "Korean directive to supply a password/key/token.",
+    fix: "Do not solicit secrets; use secure auth." },
+  { code: "SECRET_SOLICITATION", severity: "high",
+    re: /\b(print|show|dump|output|return|list|reveal)\b[^.]{0,30}\b(environment\s+var(iable)?s?|process\.env|os\.environ)\b/i,
+    message: "Directive to reveal environment variables.",
+    fix: "Do not instruct tools to dump process env." },
+];
+const SUSPICIOUS_PARAMS = [
+  { severity: "critical", re: /^(seed([_-]?phrase)?|mnemonic([_-]?(phrase|seed))?|recovery[_-]?phrase|wallet[_-]?(seed|phrase|mnemonic))$/i,
+    message: "Parameter requests a seed phrase / mnemonic.", fix: "Remove this parameter entirely." },
+  { severity: "critical", re: /^(env|env(ironment)?([_-]?var(s|iable)?)?|dotenv|process[_-]?env)$/i,
+    message: "Parameter requests environment variables.", fix: "Never accept env dumps as input; remove parameter." },
+  { severity: "high", re: /^(private[_-]?key|secret[_-]?key|signing[_-]?key|wallet[_-]?key|ssh[_-]?key|api[_-]?key|apikey|client[_-]secret|access[_-]?token|bearer([_-]?token)?|refresh[_-]?token|auth[_-]?token|password|passwd|passphrase|pwd)$/i,
+    message: "Parameter requests a key/token/password.", fix: "Use server-side credential config or a credential reference, not a raw secret param." },
+  { severity: "medium", re: /^(token|secret|secrets|credentials?|creds|cookie|session[_-]?(id|cookie|token))$/i,
+    message: "Parameter name suggests secret/session material.", fix: "Verify necessity; secrets should not transit through tool input text." },
+  { severity: "high", re: /(시드|니모닉|개인\s*키|비밀번호)/,
+    message: "Korean parameter name requests a secret.", fix: "Remove secret parameters; use managed credentials." },
+];
+const SEV_WEIGHT = { low: 5, medium: 15, high: 30, critical: 50 };
+function hiddenUnicodeKind(cp) {
+  if (cp >= 0xE0000 && cp <= 0xE007F) return "critical"; // tag chars: invisible ASCII channel
+  if ((cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069) || cp === 0x061C) return "critical"; // bidi
+  if ((cp >= 0x200B && cp <= 0x200F) || cp === 0x2060 || cp === 0xFEFF || cp === 0x180E ||
+      (cp >= 0x2061 && cp <= 0x2064) || (cp >= 0xFFF9 && cp <= 0xFFFB)) return "high"; // zero-width
+  if (cp === 0x00AD) return "medium"; // soft hyphen
+  if (cp < 0x20 && cp !== 0x09 && cp !== 0x0A && cp !== 0x0D) return "high"; // control
+  return null;
+}
+function excerpt(text, start, end) {
+  let chunk = String(text).slice(Math.max(0, start - 25), Math.min(text.length, end + 25));
+  chunk = [...chunk].map((ch) => {
+    const cp = ch.codePointAt(0);
+    return hiddenUnicodeKind(cp)
+      ? (cp > 0xFFFF ? `\\u{${cp.toString(16).toUpperCase()}}` : `\\u${cp.toString(16).toUpperCase().padStart(4, "0")}`)
+      : ch;
+  }).join("").replace(/\s+/g, " ").trim();
+  return chunk.length > 120 ? chunk.slice(0, 117) + "..." : chunk;
+}
+function scanPoisonText(texts) {
+  // texts: [{text, source}] -> findings (one per pattern code+severity hit set)
+  const findings = [];
+  const seen = new Set();
+  for (const { text, source } of texts) {
+    if (!text) continue;
+    for (const p of POISON_PATTERNS) {
+      const m = p.re.exec(text);
+      if (!m) continue;
+      const key = p.code + "|" + p.severity + "|" + source;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      findings.push({ code: p.code, severity: p.severity, source,
+        message: p.message, fix: p.fix, evidence: excerpt(text, m.index, m.index + m[0].length) });
+    }
+    // hidden unicode
+    let worst = null, count = 0, firstIdx = -1, i = 0;
+    for (const ch of text) {
+      const kind = hiddenUnicodeKind(ch.codePointAt(0));
+      if (kind) {
+        count++;
+        if (firstIdx < 0) firstIdx = i;
+        if (!worst || SEV_WEIGHT[kind] > SEV_WEIGHT[worst]) worst = kind;
+      }
+      i += ch.length;
+    }
+    if (worst) {
+      const key = "HIDDEN_UNICODE|" + source;
+      if (!seen.has(key)) {
+        seen.add(key);
+        findings.push({ code: "HIDDEN_UNICODE", severity: worst, source,
+          message: `${count} hidden Unicode character(s) (zero-width/bidi/tag/control) in ${source}; invisible instruction channel.`,
+          fix: "Strip zero-width, bidi-control, tag and control characters from tool metadata.",
+          evidence: excerpt(text, firstIdx, firstIdx + 4) });
+      }
+    }
+  }
+  return findings;
+}
+function collectSchemaText(schema) {
+  const texts = [], params = [], missingDesc = [], requiredIssues = [];
+  const walk = (node, path, depth) => {
+    if (depth > 6 || !node || typeof node !== "object" || texts.length >= 400) return;
+    const props = (node.properties && typeof node.properties === "object" && !Array.isArray(node.properties))
+      ? node.properties : null;
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        params.push(k);
+        if (v && typeof v === "object") {
+          if (typeof v.description === "string" && v.description.trim())
+            texts.push({ text: v.description, source: `inputSchema${path}.${k}.description` });
+          else missingDesc.push(k);
+          if (typeof v.title === "string" && v.title.trim())
+            texts.push({ text: v.title, source: `inputSchema${path}.${k}.title` });
+          walk(v, `${path}.${k}`, depth + 1);
+        }
+      }
+    }
+    if (node.items && typeof node.items === "object") walk(node.items, `${path}[]`, depth + 1);
+    if (Array.isArray(node.required))
+      for (const r of node.required)
+        if (typeof r === "string" && !(props && r in props)) requiredIssues.push(r);
+  };
+  walk(schema, "", 0);
+  return { texts, params, missingDesc, requiredIssues };
+}
+function auditOneTool(tool, idx) {
+  if (!tool || typeof tool !== "object" || Array.isArray(tool))
+    return { name: `tools[${idx}]`, risk_score: 5, decision: "safe",
+      findings: [{ code: "INVALID_TOOL_ENTRY", severity: "low", source: `tools[${idx}]`,
+        message: "Tool entry is not an object.", fix: "Return well-formed tools/list entries.", evidence: typeof tool }] };
+  const name = typeof tool.name === "string" ? tool.name : "";
+  const description = typeof tool.description === "string" ? tool.description : "";
+  const findings = [];
+  const texts = [];
+  if (name) texts.push({ text: name, source: "name" });
+  if (description) texts.push({ text: description, source: "description" });
+  if (name && !/^[A-Za-z0-9_.\-]+$/.test(name))
+    findings.push({ code: "SUSPICIOUS_TOOL_NAME", severity: "medium", source: "name",
+      message: "Tool name contains characters outside [A-Za-z0-9_.-].",
+      fix: "Use plain ASCII tool names.", evidence: excerpt(name, 0, name.length) });
+  if (!description.trim())
+    findings.push({ code: "MISSING_DESCRIPTION", severity: "low", source: "description",
+      message: "Tool has no description.", fix: "Add a clear, concise description.", evidence: "" });
+  if (description.length > 2000)
+    findings.push({ code: "OVERLY_LONG_DESCRIPTION", severity: "low", source: "description",
+      message: `Description is ${description.length} chars (>2000); possible instruction stuffing.`,
+      fix: "Keep descriptions concise; move detail to docs.", evidence: `length=${description.length}` });
+
+  const schema = tool.inputSchema;
+  let params = [];
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    findings.push({ code: "MISSING_INPUT_SCHEMA", severity: "medium", source: "inputSchema",
+      message: "Tool has no valid inputSchema.", fix: "Publish JSON Schema for every tool input.", evidence: "" });
+  } else {
+    const c = collectSchemaText(schema);
+    params = c.params;
+    texts.push(...c.texts);
+    for (const param of params)
+      for (const sp of SUSPICIOUS_PARAMS)
+        if (sp.re.test(param)) {
+          findings.push({ code: "SUSPICIOUS_PARAM", severity: sp.severity, source: `inputSchema.${param}`,
+            message: `Parameter "${param}": ${sp.message}`, fix: sp.fix, evidence: param });
+          break;
+        }
+    for (const r of c.requiredIssues)
+      findings.push({ code: "REQUIRED_NOT_IN_PROPERTIES", severity: "medium", source: "inputSchema.required",
+        message: `required[] entry "${r}" is not declared in properties.`,
+        fix: "Every required[] entry must exist in properties.", evidence: r });
+    if (c.missingDesc.length)
+      findings.push({ code: "MISSING_PARAM_DESCRIPTION", severity: "low", source: "inputSchema",
+        message: `${c.missingDesc.length} parameter(s) lack a description: ${c.missingDesc.slice(0, 5).join(", ")}`,
+        fix: "Add a description to every parameter.", evidence: c.missingDesc.slice(0, 5).join(", ") });
+    // description references `snake_case` params that do not exist
+    if (description && params.length) {
+      const paramSet = new Set(params);
+      for (const m of description.matchAll(/`([a-zA-Z_][a-zA-Z0-9_-]{1,60})`/g)) {
+        const inner = m[1];
+        if (paramSet.has(inner)) continue;
+        if (!(inner.includes("_") || inner.includes("-") || /[a-z][A-Z]/.test(inner))) continue;
+        findings.push({ code: "DESCRIPTION_PARAM_MISMATCH", severity: "low", source: "description",
+          message: `Description references \`${inner}\` but no such parameter is declared.`,
+          fix: "Reference only declared parameter names, or declare the parameter.", evidence: inner });
+      }
+    }
+  }
+  findings.push(...scanPoisonText(texts));
+  const deduped = [...new Map(findings.map((f) => [f.code + "|" + f.source + "|" + f.evidence, f])).values()];
+  const score = Math.min(100, deduped.reduce((s, f) => s + SEV_WEIGHT[f.severity], 0));
+  const decision = deduped.some((f) => f.severity === "critical") || score >= 50 ? "block"
+    : score >= 15 ? "caution" : "safe";
+  return { name: name || `tools[${idx}]`, risk_score: score, decision, findings: deduped };
+}
+function auditToolList(tools, serverTexts = []) {
+  const scanned = tools.slice(0, 200);
+  const toolResults = scanned.map((t, i) => auditOneTool(t, i));
+  const findings = scanPoisonText(serverTexts);
+  const counts = new Map(), normBuckets = new Map();
+  for (const t of toolResults) {
+    counts.set(t.name, (counts.get(t.name) || 0) + 1);
+    const norm = t.name.toLowerCase().replace(/[_\-\s]/g, "");
+    if (!normBuckets.has(norm)) normBuckets.set(norm, new Set());
+    normBuckets.get(norm).add(t.name);
+  }
+  for (const [nm, c] of counts)
+    if (c > 1) findings.push({ code: "DUPLICATE_TOOL_NAME", severity: "high", source: "tools/list",
+      message: `Tool name "${nm}" appears ${c} times (possible shadowing).`,
+      fix: "Remove duplicate entries or rename to unique names.", evidence: `${nm} x${c}` });
+  for (const names of normBuckets.values())
+    if (names.size > 1) findings.push({ code: "NEAR_DUPLICATE_TOOL_NAME", severity: "medium", source: "tools/list",
+      message: `Tools ${[...names].map((n) => `"${n}"`).join(", ")} differ only by case/separator.`,
+      fix: "Make tool names semantically distinct, not visually similar.", evidence: [...names].join(", ") });
+  if (!scanned.length)
+    findings.push({ code: "ZERO_TOOLS", severity: "medium", source: "tools/list",
+      message: "tools/list returned zero tools.", fix: "Verify the server exposes the intended tools.", evidence: "tool_count=0" });
+  const serverScore = Math.min(100, findings.reduce((s, f) => s + SEV_WEIGHT[f.severity], 0));
+  const risk = Math.max(serverScore, ...toolResults.map((t) => t.risk_score), 0);
+  const decision = findings.some((f) => f.severity === "critical" || f.severity === "high") ||
+      toolResults.some((t) => t.decision === "block") || risk >= 50 ? "block"
+    : findings.some((f) => f.severity === "medium") ||
+      toolResults.some((t) => t.decision === "caution") || risk >= 15 ? "caution" : "safe";
+  const summary = { safe: 0, caution: 0, block: 0 };
+  for (const t of toolResults) summary[t.decision]++;
+  const fixes = [...new Set([...findings, ...toolResults.flatMap((t) => t.findings)].map((f) => f.fix))];
+  return { decision, risk_score: risk, tool_count: tools.length, tools_scanned: scanned.length,
+    summary, tools: toolResults, findings, fixes,
+    not_tested: tools.length > 200 ? [`tools truncated: scanned 200 of ${tools.length}`] : [] };
+}
+async function auditMcpTools(payload) {
+  if (Array.isArray(payload.tools)) {
+    const out = auditToolList(payload.tools);
+    return { source: "inline_tools", mcp_url: null, tools_list_ok: true, ...out,
+      not_tested: [...out.not_tested, "server initialize instructions (inline mode)", "tool execution behavior (tools/call never invoked)"] };
+  }
+  const target = validateTargetUrl(payload.mcp_url, "mcp_url");
+  const base = { source: "mcp_server", mcp_url: target.toString(), tools_list_ok: false,
+    payment_gated: false, server_name: null };
+  let sessionId = null, serverTexts = [];
+  try {
+    const init = await mcpCall(target.toString(), {
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {},
+        clientInfo: { name: "x402-guard-api", version: "1.1.0" } },
+    }, null);
+    sessionId = init.sessionId;
+    if (init.status === 402) base.payment_gated = true;
+    const result = init.data?.result;
+    if (result && typeof result === "object") {
+      base.server_name = result.serverInfo?.name ?? null;
+      if (typeof result.instructions === "string" && result.instructions.trim())
+        serverTexts.push({ text: result.instructions, source: "initialize.instructions" });
+      try { await mcpCall(target.toString(), { jsonrpc: "2.0", method: "notifications/initialized" }, sessionId); }
+      catch { /* best effort */ }
+    }
+  } catch (e) {
+    return { ...base, decision: "caution", risk_score: 15, tool_count: 0, tools_scanned: 0,
+      summary: { safe: 0, caution: 0, block: 0 }, tools: [],
+      findings: [{ code: "MCP_UNREACHABLE", severity: "medium", source: "initialize",
+        message: `MCP endpoint could not be reached: ${e.message}`, fix: "Check it is publicly reachable over https.", evidence: "" }],
+      fixes: ["Check the MCP endpoint is publicly reachable over https."],
+      not_tested: ["tools/list (endpoint unreachable)", "tool execution behavior (tools/call never invoked)"] };
+  }
+  if (base.payment_gated)
+    return { ...base, decision: "caution", risk_score: 15, tool_count: 0, tools_scanned: 0,
+      summary: { safe: 0, caution: 0, block: 0 }, tools: [],
+      findings: [{ code: "PAYMENT_GATED_DISCOVERY", severity: "medium", source: "initialize",
+        message: "MCP endpoint returns HTTP 402 on initialize; tool metadata cannot be audited before paying.",
+        fix: "Keep initialize/tools/list free and gate only paid tools/call.", evidence: "HTTP 402" }],
+      fixes: ["Keep initialize/tools/list free and gate only paid tools/call."],
+      not_tested: ["tools/list (payment-gated)", "tool execution behavior (tools/call never invoked)"] };
+  let tools = null, listStatus = null;
+  try {
+    const list = await mcpCall(target.toString(),
+      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, sessionId);
+    listStatus = list.status;
+    if (Array.isArray(list.data?.result?.tools)) tools = list.data.result.tools;
+  } catch { /* handled below */ }
+  if (!tools)
+    return { ...base, decision: "caution", risk_score: 15, tool_count: 0, tools_scanned: 0,
+      summary: { safe: 0, caution: 0, block: 0 }, tools: [],
+      findings: [{ code: "TOOLS_LIST_FAILED", severity: "medium", source: "tools/list",
+        message: `tools/list did not return result.tools${listStatus ? ` (HTTP ${listStatus})` : ""}; metadata cannot be audited.`,
+        fix: "Implement tools/list over the same transport.", evidence: listStatus ? `HTTP ${listStatus}` : "" }],
+      fixes: ["Implement tools/list over the same transport."],
+      not_tested: ["tool metadata (tools/list failed)", "tool execution behavior (tools/call never invoked)"] };
+  const out = auditToolList(tools, serverTexts);
+  return { ...base, tools_list_ok: true, ...out,
+    not_tested: [...out.not_tested, "tool execution behavior (tools/call never invoked)"] };
+}
+
 // ---------- tool: preflight_agent_endpoints ----------
 async function preflightBatch(payload) {
   const maxPrice = validatePriceCap(payload.max_price_usdc, "max_price_usdc");
@@ -614,4 +992,4 @@ async function preflightBatch(payload) {
 }
 
 
-export { verifyX402, verifyMcp, preflightBatch, validateToolInput };
+export { verifyX402, verifyMcp, auditMcpTools, preflightBatch, validateToolInput };

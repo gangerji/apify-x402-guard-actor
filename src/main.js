@@ -1,16 +1,19 @@
 import { Actor } from 'apify';
-import { verifyX402, verifyMcp, preflightBatch, validateToolInput } from './core.js';
+import { verifyX402, verifyMcp, auditMcpTools, preflightBatch, validateToolInput } from './core.js';
 
 // Pay-per-event: charge ONLY after a successful result has been stored.
 // Input errors (including SSRF-blocked targets) and any thrown failure
 // (4xx/5xx equivalent) exit before this point, so Actor.charge() is
 // never called for them. A completed probe that returns a FAIL/WARN
 // verdict is a successful result and is charged, same as the API.
+// Likewise a completed audit-mcp-tools run is charged on any decision
+// (safe/caution/block): the scan ran and produced a result.
 // Event names must match the pricing events defined in Apify Console
 // (Publication > Monetization > Pay per event).
 const CHARGE_EVENTS = {
     'verify-x402': 'verify-x402',
     'verify-mcp': 'verify-mcp',
+    'audit-mcp-tools': 'audit-mcp-tools',
     'preflight-batch': 'preflight-batch',
 };
 
@@ -18,12 +21,14 @@ const CHARGE_EVENTS = {
 const MODE_ALIASES = {
     verify_x402_endpoint: 'verify-x402',
     verify_mcp_server: 'verify-mcp',
+    audit_mcp_tools: 'audit-mcp-tools',
     preflight_agent_endpoints: 'preflight-batch',
 };
 
 const TOOLS = {
     'verify-x402': { tool: 'verify_x402_endpoint', run: verifyX402 },
     'verify-mcp': { tool: 'verify_mcp_server', run: verifyMcp },
+    'audit-mcp-tools': { tool: 'audit_mcp_tools', run: auditMcpTools },
     'preflight-batch': { tool: 'preflight_agent_endpoints', run: preflightBatch },
 };
 
@@ -48,7 +53,7 @@ try {
     const mode = MODE_ALIASES[input.mode] ?? input.mode ?? 'verify-x402';
     const entry = TOOLS[mode];
     if (!entry) {
-        throw new Error(`unknown mode: ${mode} (expected verify-x402, verify-mcp, or preflight-batch)`);
+        throw new Error(`unknown mode: ${mode} (expected verify-x402, verify-mcp, audit-mcp-tools, or preflight-batch)`);
     }
 
     // Validation (shape + SSRF/DNS checks) throws on bad input before

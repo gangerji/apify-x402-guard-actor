@@ -1,0 +1,18 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Output schema of the x402Guard Actor",
+    "properties": {
+        "results": {
+            "type": "string",
+            "title": "Results",
+            "description": "Result object for the executed mode (verify-x402, verify-mcp, or preflight-batch), stored as a single dataset item.",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        },
+        "output": {
+            "type": "string",
+            "title": "Output",
+            "description": "The same result object stored in the default key-value store under the OUTPUT key.",
+            "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/OUTPUT"
+        }
+    }
+}

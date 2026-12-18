@@ -5,7 +5,7 @@
         "results": {
             "type": "string",
             "title": "Results",
-            "description": "Result object for the executed mode (verify-x402, verify-mcp, or preflight-batch), stored as a single dataset item.",
+            "description": "Result object for the executed mode (verify-x402, verify-mcp, audit-mcp-tools, or preflight-batch), stored as a single dataset item.",
             "template": "{{links.apiDefaultDatasetUrl}}/items"
         },
         "output": {

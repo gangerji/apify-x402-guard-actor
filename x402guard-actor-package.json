@@ -1,0 +1,13 @@
+{
+  "name": "x402-guard",
+  "version": "1.1.0",
+  "type": "module",
+  "description": "x402Guard Apify Actor: pre-payment verification of x402 endpoints and MCP servers",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "apify": "^3.0.0"
+  }
+}
